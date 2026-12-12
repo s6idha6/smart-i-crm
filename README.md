@@ -19,21 +19,21 @@ Just open `index.html` in a browser (needs internet for Tailwind/SheetJS CDN scr
 3. Open `https://<username>.github.io/<repo>/`.
 (Note: GitHub Pages on a free account needs a **public** repo. Netlify / Vercel can host private repos.)
 
-## Google Drive backend (optional)
-1. Go to script.google.com -> New project -> paste `backend/google_drive_crm_backend.js`.
-2. The `API_SECURITY_KEY` in that file is your secret. Change it if you like (or set a Script Property named `API_SECURITY_KEY`).
-3. Deploy -> New deployment -> Web app -> Execute as: Me, Access: Anyone -> copy the Web App URL (ends with `/exec`).
-   After any later script edit: Deploy -> Manage deployments -> Edit -> New version.
-4. In the CRM click the "Drive Offline" chip -> paste the Web App URL **and the same security key** -> Test -> Save.
-   (Each browser/device needs this once; the key is not stored in `index.html`.)
+## Central database (Google Sheets) - so every partner sees the same data
+1. script.google.com -> New project -> paste `backend/google_drive_crm_backend.js` -> Deploy -> New deployment -> Web app
+   (Execute as: Me, Who has access: Anyone) -> copy the Web App URL (ends with `/exec`).
+   After editing the script later: Deploy -> Manage deployments -> Edit -> New version.
+2. Open `config.js` and paste the URL into `driveUrl`. Commit/upload it. No secret goes in this file.
+3. Everyone signs in with their own CRM username + PIN (checked by the backend against the Partners sheet),
+   on any phone or laptop. Leads, quotations, invoices, payments, employees and photos are saved centrally.
 
-How sync works: on login the CRM pulls the latest from Google Sheets; every change is pushed automatically ~5 s later
-(Leads, Quotations, Employees, Audit log, company/bank details, partners). Site photos are stored in Drive.
-Limitation: deleting a record locally does not delete it from the Sheet, and the cloud copy wins on pull.
+How it works: each device pushes only what it changed and adopts everything else from the sheet (refresh every minute,
+and when the app is reopened). Only the Primary Admin can delete; deleted rows are archived in the sheet
+(`_deleted` = TRUE) and can be restored by clearing that cell. Offline changes sync when the connection returns.
 
 ## Bank details
 Admin -> Settings -> "Bank & Payment Details". Printed on Tax Invoices; leave blank to hide.
 
 ## Security notes
 - Default login is `sridhar` / PIN `1234` (kept as requested) - change it before sharing widely.
-- The security key lives in the backend file, so prefer a **private** repo.
+- Use strong PINs: the Web App URL is public, so the PIN is the only lock (8 wrong tries locks that user for 10 min).

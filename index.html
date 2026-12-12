@@ -10,6 +10,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="Smart I CRM">
   <meta name="theme-color" content="#1e40af">
+  <script src="config.js"></script>
   <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
   <style>
     ::-webkit-scrollbar { width: 6px; height: 6px; }
@@ -1356,7 +1357,7 @@
           <input type="url" id="googleDriveApiUrl" placeholder="https://script.google.com/macros/s/.../exec" class="w-full px-3 py-2 rounded-xl border border-slate-300 font-mono outline-none">
         </div>
         <div>
-          <label class="block font-bold text-slate-700 mb-1">Security Token Key</label>
+          <label class="block font-bold text-slate-700 mb-1">Admin Master Key (optional)</label>
           <input type="text" id="googleDriveSecurityKey" class="w-full px-3 py-2 rounded-xl border border-slate-300 font-mono outline-none">
         </div>
         <div id="cloudSyncStatusMsg" class="hidden p-3 rounded-xl text-xs font-bold"></div>
@@ -1631,7 +1632,7 @@
       pinInput.type = pinInput.type === "password" ? "text" : "password";
     }
 
-    function handleLoginSubmit(e) {
+    async function handleLoginSubmit(e) {
       if (e) e.preventDefault();
       
       let rawUser = document.getElementById('loginUsername').value || "";
@@ -1647,12 +1648,44 @@
         return;
       }
 
-      let matched = partners.find(p => {
-        const usernameMatch = p.username.toLowerCase() === cleanUser;
-        const nameMatch = p.name.toLowerCase() === cleanUser;
-        const pinMatch = String(p.pin) === cleanPin;
-        return (usernameMatch || nameMatch) && pinMatch;
-      });
+      let matched = null;
+      const btn = document.querySelector('#loginForm button[type="submit"]');
+      if (cloudConfig.apiUrl) {
+        // Central database decides who can sign in (works on any new phone/laptop)
+        if (btn) { btn.disabled = true; btn.dataset.label = btn.textContent; btn.textContent = 'Signing in...'; }
+        try {
+          const ctrl = new AbortController();
+          const t = setTimeout(() => ctrl.abort(), 20000);
+          const resp = await fetch(cloudConfig.apiUrl, { method: 'POST', signal: ctrl.signal, body: JSON.stringify({ action: 'LOGIN', auth: { username: cleanUser, pin: cleanPin } }) });
+          clearTimeout(t);
+          const res = await resp.json();
+          if (res.status === 'success' && res.partner) {
+            const cp = Object.assign({}, res.partner, { pin: String(res.partner.pin), isPrimary: res.partner.isPrimary === true || String(res.partner.isPrimary).toUpperCase() === 'TRUE' });
+            const idx = partners.findIndex(p => p.username === cp.username);
+            if (idx >= 0) partners[idx] = Object.assign({}, partners[idx], cp); else partners.push(cp);
+            matched = partners.find(p => p.username === cp.username);
+          } else if (res.code === 'LOCKED') {
+            if (btn) { btn.disabled = false; btn.textContent = btn.dataset.label; }
+            const errBox = document.getElementById('loginErrorMessage');
+            document.getElementById('loginErrorText').textContent = res.message;
+            errBox.classList.remove('hidden');
+            return;
+          }
+          // AUTH failure: fall through to the local check (admin can still open this device's own copy)
+        } catch (err) { /* offline: use local accounts below */ }
+        if (btn) { btn.disabled = false; btn.textContent = btn.dataset.label || 'Login'; }
+      }
+
+      if (!matched) {
+        matched = partners.find(p => {
+          const usernameMatch = p.username.toLowerCase() === cleanUser;
+          const nameMatch = p.name.toLowerCase() === cleanUser;
+          const pinMatch = String(p.pin) === cleanPin;
+          return (usernameMatch || nameMatch) && pinMatch;
+        });
+        // A partner removed/changed on the server must not keep using an old local copy while online
+        if (matched && cloudConfig.apiUrl && !matched.isPrimary && navigator.onLine) matched = null;
+      }
 
       if (!matched) {
         const errBox = document.getElementById('loginErrorMessage');
@@ -1691,6 +1724,7 @@
       switchTab('dashboard');
       renderAll();
       updateAdminButtons();
+      startPeriodicSync();
       if (typeof pullFromGoogleDrive === 'function') pullFromGoogleDrive();
       initLogo();
     populateAllVerticalDropdowns();
@@ -2702,6 +2736,7 @@
       if (!currentPartner || !currentPartner.isPrimary) { showToast('❌ Only Primary Admin can delete!', 'error'); return; }
       if (confirm("Are you sure you want to delete this document?")) {
         quotations = quotations.filter(q => q.id !== quoteId);
+        queueCloudDelete('quotation', quoteId);
         addAudit("QUOTE_DELETED", `Deleted document ${quoteId} by ${currentPartner.name}`);
         showToast('🗑️ Document deleted.', 'info');
       }
@@ -3262,18 +3297,22 @@
 
         // --- GOOGLE DRIVE CLOUD SYNC ENGINE ---
     let cloudConfig = {
-      apiUrl: localStorage.getItem("smart_i_drive_url") || "",
+      apiUrl: localStorage.getItem("smart_i_drive_url") || ((window.SMART_I_CONFIG && window.SMART_I_CONFIG.driveUrl) || "").trim(),
       securityKey: localStorage.getItem("smart_i_drive_key") || "",
       isConnected: false
     };
 
+    let cloudStatus = { ok: null, time: '', err: '' };
     function updateCloudSyncUI() {
       const dot = document.getElementById('driveSyncDot');
       const label = document.getElementById('driveSyncLabel');
       if (!dot || !label) return;
-      if (cloudConfig.apiUrl) {
+      if (cloudConfig.apiUrl && cloudStatus.ok === false) {
+        dot.className = "w-2.5 h-2.5 rounded-full bg-rose-500";
+        label.textContent = "Sync failed - tap to retry";
+      } else if (cloudConfig.apiUrl) {
         dot.className = "w-2.5 h-2.5 rounded-full bg-emerald-500";
-        label.textContent = "Google Drive Synced";
+        label.textContent = cloudStatus.time ? "Cloud synced " + cloudStatus.time : "Google Drive Connected";
       } else {
         dot.className = "w-2.5 h-2.5 rounded-full bg-amber-500 animate-pulse";
         label.textContent = "Drive Offline (Click to Connect)";
@@ -3308,7 +3347,7 @@
       try {
         const resp = await fetch(url, {
           method: "POST",
-          body: JSON.stringify({ action: "PING", securityKey: key })
+          body: JSON.stringify({ action: "PING" })
         });
         const res = await resp.json();
         if (res.status === "success") {
@@ -3335,6 +3374,7 @@
 
       updateCloudSyncUI();
       closeCloudSyncModal();
+      startPeriodicSync();
 
       if (url) {
         await syncDataWithGoogleDrive();
@@ -3445,28 +3485,61 @@
       setTimeout(() => { if (toast.parentNode) toast.remove(); }, 3500);
     }
 
-    // ---- Google Drive sync (pull on login, auto-push after changes) ----
-    let autoSyncTimer = null;
+    // ---- Central database sync (Google Sheets via Apps Script) ----
+    // Server is the source of truth. Each device pushes only the records it changed,
+    // adopts everything else from the server, and only the Primary Admin can delete.
+    const SYNC_SNAP_KEY = 'smart_i_sync_snap_v1';
+    const PENDING_DEL_KEY = 'smart_i_pending_deletes_v1';
+    let autoSyncTimer = null, periodicSyncTimer = null;
     let suppressAutoSync = false;
     let syncInFlight = false;
 
-    async function driveApi(payload) {
-      const resp = await fetch(cloudConfig.apiUrl, {
-        method: 'POST',
-        body: JSON.stringify(Object.assign({ securityKey: cloudConfig.securityKey }, payload))
-      });
-      const res = await resp.json();
-      if (res.status !== 'success') throw new Error(res.message || 'Drive error');
-      return res;
+    function stableStringify(v) {
+      if (Array.isArray(v)) return '[' + v.map(stableStringify).join(',') + ']';
+      if (v && typeof v === 'object') return '{' + Object.keys(v).sort().map(k => JSON.stringify(k) + ':' + stableStringify(v[k])).join(',') + '}';
+      return JSON.stringify(v === undefined ? null : v);
+    }
+    function hashOf(v) {
+      const str = stableStringify(v);
+      let h = 5381;
+      for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0;
+      return h + ':' + str.length;
+    }
+    function readJSON(key, fallback) { try { const v = JSON.parse(localStorage.getItem(key)); return v == null ? fallback : v; } catch (e) { return fallback; } }
+
+    function cloudAuth() {
+      return currentPartner ? { username: currentPartner.username, pin: String(currentPartner.pin) } : undefined;
+    }
+
+    async function driveApi(payload, authOverride) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 60000);
+      try {
+        const resp = await fetch(cloudConfig.apiUrl, {
+          method: 'POST',
+          signal: ctrl.signal,
+          body: JSON.stringify(Object.assign({ securityKey: cloudConfig.securityKey || undefined, auth: authOverride || cloudAuth() }, payload))
+        });
+        const res = await resp.json();
+        if (res.status !== 'success') { const e = new Error(res.message || 'Drive error'); e.code = res.code; throw e; }
+        return res;
+      } finally { clearTimeout(timer); }
     }
 
     function scheduleAutoSync() {
-      if (suppressAutoSync || !cloudConfig.apiUrl || !cloudConfig.securityKey || !currentPartner) return;
+      if (suppressAutoSync || !cloudConfig.apiUrl || !currentPartner) return;
       clearTimeout(autoSyncTimer);
-      autoSyncTimer = setTimeout(() => syncDataWithGoogleDrive(true), 5000);
+      autoSyncTimer = setTimeout(() => syncDataWithGoogleDrive(true), 4000);
     }
 
-    // Merge by id. remoteWins=true -> cloud copy replaces local copy for the same id.
+    function startPeriodicSync() {
+      clearInterval(periodicSyncTimer);
+      if (!cloudConfig.apiUrl) return;
+      periodicSyncTimer = setInterval(() => { if (currentPartner && !document.hidden) syncDataWithGoogleDrive(true); }, 60000);
+    }
+    document.addEventListener('visibilitychange', () => { if (!document.hidden && currentPartner && cloudConfig.apiUrl) syncDataWithGoogleDrive(true); });
+
+    // Merge by id; remoteWins=true -> second list replaces first for the same id
     function mergeById(local, remote, remoteWins) {
       const map = new Map();
       (local || []).forEach(x => map.set(String(x.id), x));
@@ -3480,85 +3553,151 @@
         if ('images' in r && !Array.isArray(r.images)) r.images = [];
         if ('followUpHistory' in r && !Array.isArray(r.followUpHistory)) r.followUpHistory = [];
         if ('items' in r && !Array.isArray(r.items)) r.items = [];
+        if ('payments' in r && !Array.isArray(r.payments)) delete r.payments;
         return r;
       });
     }
 
-    function applyCloudData(res) {
-      res = Object.assign({}, res, {
-        leads: normalizeCloudRecords(res.leads, ['customerName', 'phone', 'location', 'vertical', 'referrerName', 'referrerPhone', 'notes']).map(l => { if (!Array.isArray(l.images)) l.images = []; if (!Array.isArray(l.followUpHistory)) l.followUpHistory = []; return l; }),
-        quotations: normalizeCloudRecords(res.quotations, ['customerName', 'phone', 'location', 'vertical', 'refNum']).map(q => { if (!Array.isArray(q.items)) q.items = []; return q; }),
-        employees: normalizeCloudRecords(res.employees, ['name', 'phone', 'empCode'])
-      });
-      suppressAutoSync = true;
-      try {
-        leads = mergeById(leads, res.leads, true);
-        quotations = mergeById(quotations, res.quotations, true);
-        employees = mergeById(employees, res.employees, true);
-        auditLogs = mergeById(auditLogs, res.auditLogs, true).sort((a, b) => Number(b.id) - Number(a.id)).slice(0, 500);
-        localStorage.setItem(EMPLOYEES_KEY, JSON.stringify(employees));
-        if (res.settings && res.settings.companyInfo) {
-          localStorage.setItem(COMPANY_INFO_KEY, JSON.stringify(res.settings.companyInfo));
-          loadCompanyInfoToForm();
-        }
-        // Partners: add new partners from cloud, never remove/replace the primary admin
-        if (Array.isArray(res.partners) && res.partners.length) {
-          const cloud = res.partners.filter(p => p && p.username && p.pin !== '' && p.pin != null).map(p => Object.assign({}, p, { pin: String(p.pin), isPrimary: p.isPrimary === true || p.isPrimary === 'true' || p.isPrimary === 'TRUE' }));
-          const merged = mergeById(partners, cloud, false);
-          if (merged.some(p => p.username === 'sridhar')) partners = merged;
-        }
-        saveState();
-        if (typeof renderEmployees === 'function') renderEmployees();
-      } finally {
-        suppressAutoSync = false;
-      }
+    const SYNC_KINDS = [
+      { kind: 'lead', key: 'leads', get: () => leads, set: v => { leads = v; }, text: ['customerName', 'phone', 'location', 'vertical', 'referrerName', 'referrerPhone', 'notes'] },
+      { kind: 'quotation', key: 'quotations', get: () => quotations, set: v => { quotations = v; }, text: ['customerName', 'phone', 'location', 'vertical', 'refNum'] },
+      { kind: 'employee', key: 'employees', get: () => employees, set: v => { employees = v; }, text: ['name', 'phone', 'empCode'] }
+    ];
+
+    async function flushPendingDeletes() {
+      const pending = readJSON(PENDING_DEL_KEY, []);
+      if (!pending.length || !currentPartner || !currentPartner.isPrimary) return;
+      await driveApi({ action: 'DELETE_RECORD', items: pending });
+      localStorage.removeItem(PENDING_DEL_KEY);
     }
 
-    // Pull latest from cloud (used right after login)
-    async function pullFromGoogleDrive() {
-      if (!cloudConfig.apiUrl || !cloudConfig.securityKey) return;
-      try {
-        const res = await driveApi({ action: 'GET_ALL_DATA' });
-        applyCloudData(res);
-        showToast('☁️ Latest data loaded from Google Drive', 'success');
-      } catch (e) {
-        showToast('⚠️ Drive pull failed: ' + e.message, 'error');
-      }
+    // Admin deleted something: remember it so the server archives it on next sync
+    function queueCloudDelete(kind, id) {
+      const pending = readJSON(PENDING_DEL_KEY, []);
+      pending.push({ kind: kind, id: String(id) });
+      safeSetItem(PENDING_DEL_KEY, JSON.stringify(pending));
+      scheduleAutoSync();
     }
 
-    // Push local data, then adopt the merged cloud copy
     async function syncDataWithGoogleDrive(silent) {
-      if (!cloudConfig.apiUrl) { showToast('⚠️ Google Drive URL not configured.', 'info'); return; }
-      if (!cloudConfig.securityKey) { showToast('⚠️ Enter the Security Key in Drive settings.', 'error'); return; }
+      if (!cloudConfig.apiUrl) { if (silent !== true) showToast('⚠️ Database URL not configured. Add it in config.js or Drive settings.', 'info'); return; }
+      if (!currentPartner) return;
       if (syncInFlight) return;
       syncInFlight = true;
-      if (silent !== true) showToast('☁️ Syncing to Google Drive...', 'info');
+      if (silent !== true) showToast('☁️ Syncing with central database...', 'info');
       try {
-        const res = await driveApi({
-          action: 'SYNC_ALL_DATA',
-          data: {
-            leads, quotations, employees,
-            auditLogs: auditLogs.slice(0, 200),
-            companyInfo: getCompanyInfo(),
-            syncTime: new Date().toISOString(),
-            syncedBy: currentPartner ? currentPartner.name : 'Unknown'
-          }
+        await flushPendingDeletes();
+
+        // 1) Latest from server
+        const server = await driveApi({ action: 'GET_ALL_DATA' });
+        const snap = readJSON(SYNC_SNAP_KEY, { leads: {}, quotations: {}, employees: {} });
+        const dirtyOut = { leads: [], quotations: [], employees: [] };
+        const localHashAtPush = {};
+        const deletedSets = {};
+
+        SYNC_KINDS.forEach(k => {
+          const serverIds = new Set((server[k.key] || []).map(r => String(r.id)));
+          const delSet = new Set(((server.deletedIds || {})[k.key] || []).map(String));
+          deletedSets[k.key] = delSet;
+          localHashAtPush[k.key] = {};
+          k.get().forEach(r => {
+            const id = String(r.id);
+            const h = hashOf(r);
+            localHashAtPush[k.key][id] = h;
+            if (delSet.has(id)) return;
+            const sh = (snap[k.key] || {})[id];
+            const isDirty = sh === undefined ? !serverIds.has(id) : sh !== h;
+            if (isDirty) dirtyOut[k.key].push(r);
+          });
         });
-        applyCloudData(res);
-        if (currentPartner && currentPartner.isPrimary) {
-          try { await driveApi({ action: 'UPDATE_PARTNERS', partners }); } catch (e) {}
+
+        const localAudit = auditLogs || [];
+        const serverAuditIds = new Set((server.auditLogs || []).map(a => String(a.id)));
+        const auditOut = localAudit.filter(a => !serverAuditIds.has(String(a.id))).slice(0, 200);
+
+        const companyLocal = getCompanyInfo();
+        const companyHash = hashOf(companyLocal);
+        const pushCompany = currentPartner.isPrimary && (snap.company === undefined ? !server.settings.companyInfo : snap.company !== companyHash);
+        const partnersHash = hashOf(partners);
+        const pushPartners = currentPartner.isPrimary && (snap.partners === undefined ? !(server.partners || []).length : snap.partners !== partnersHash);
+
+        const needPush = dirtyOut.leads.length || dirtyOut.quotations.length || dirtyOut.employees.length || auditOut.length || pushCompany || pushPartners;
+        let state = server;
+        if (needPush) {
+          state = await driveApi({
+            action: 'SYNC_ALL_DATA',
+            data: {
+              leads: dirtyOut.leads, quotations: dirtyOut.quotations, employees: dirtyOut.employees,
+              auditLogs: auditOut,
+              companyInfo: pushCompany ? companyLocal : undefined,
+              partners: pushPartners ? partners : undefined
+            }
+          });
         }
+
+        // 2) Adopt server state, keeping anything edited/created while the request was in flight
+        suppressAutoSync = true;
+        const newSnap = { leads: {}, quotations: {}, employees: {} };
+        try {
+          SYNC_KINDS.forEach(k => {
+            const serverList = normalizeCloudRecords(state[k.key], k.text);
+            const delSet = new Set(((state.deletedIds || {})[k.key] || []).map(String));
+            const localById = new Map(k.get().map(r => [String(r.id), r]));
+            const out = [];
+            const serverIdSet = new Set();
+            serverList.forEach(sr => {
+              const id = String(sr.id);
+              serverIdSet.add(id);
+              const lr = localById.get(id);
+              const edited = lr && localHashAtPush[k.key][id] !== undefined && hashOf(lr) !== localHashAtPush[k.key][id];
+              if (edited) { out.push(lr); if (snap[k.key] && snap[k.key][id] !== undefined) newSnap[k.key][id] = snap[k.key][id]; }
+              else { out.push(sr); newSnap[k.key][id] = hashOf(sr); }
+            });
+            localById.forEach((lr, id) => {
+              if (serverIdSet.has(id) || delSet.has(id)) return;
+              if (localHashAtPush[k.key][id] === undefined) out.push(lr); // created during the sync
+            });
+            k.set(out);
+          });
+          employees = employees || [];
+          safeSetItem(EMPLOYEES_KEY, JSON.stringify(employees));
+
+          // audit trail: union, newest first
+          auditLogs = mergeById(auditLogs, state.auditLogs, false).sort((a, b) => Number(b.id) - Number(a.id)).slice(0, 500);
+
+          if (state.settings && state.settings.companyInfo && !pushCompany) {
+            safeSetItem(COMPANY_INFO_KEY, JSON.stringify(state.settings.companyInfo));
+            loadCompanyInfoToForm();
+          }
+          newSnap.company = hashOf(getCompanyInfo());
+
+          if (Array.isArray(state.partners) && state.partners.length && !pushPartners) {
+            const cloudPartners = state.partners.map(pt => Object.assign({}, pt, { pin: String(pt.pin == null ? '' : pt.pin), isPrimary: pt.isPrimary === true || String(pt.isPrimary).toUpperCase() === 'TRUE' }));
+            if (cloudPartners.some(pt => pt.username === 'sridhar')) {
+              partners = cloudPartners;
+              const me = partners.find(pt => pt.username === currentPartner.username);
+              if (me) currentPartner = me;
+            }
+          }
+          newSnap.partners = hashOf(partners);
+
+          safeSetItem(SYNC_SNAP_KEY, JSON.stringify(newSnap));
+          saveState();
+        } finally { suppressAutoSync = false; }
+
+        cloudStatus = { ok: true, time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), err: '' };
         updateCloudSyncUI();
-        if (silent !== true) {
-          showToast('✅ Data synced to Google Drive!', 'success');
-          suppressAutoSync = true; addAudit('CLOUD_SYNC', 'Synced CRM data to Google Drive'); suppressAutoSync = false;
-        }
+        if (silent !== true) showToast('✅ Synced! Everyone sees the same data now.', 'success');
       } catch (e) {
-        showToast('⚠️ Drive sync failed: ' + e.message, 'error');
+        cloudStatus = { ok: false, time: '', err: e.message };
+        updateCloudSyncUI();
+        showToast('⚠️ Database sync failed: ' + e.message, 'error');
       } finally {
         syncInFlight = false;
       }
     }
+
+    function pullFromGoogleDrive() { return syncDataWithGoogleDrive(true); }
 
         // ============================================================
     // LOGO MANAGEMENT
@@ -3656,6 +3795,7 @@
       if (!confirm(`Are you sure you want to delete lead "${lead.customerName}"?\n\nThis cannot be undone!`)) return;
       
       leads = leads.filter(l => l.id !== leadId);
+      queueCloudDelete('lead', leadId);
       saveState();
       renderAll();
       
@@ -4346,6 +4486,7 @@
       const emp = employees.find(e => e.id === empId);
       if (!emp || !confirm(`Delete employee "${emp.name}"?`)) return;
       employees = employees.filter(e => e.id !== empId);
+      queueCloudDelete('employee', empId);
       localStorage.setItem(EMPLOYEES_KEY, JSON.stringify(employees));
       renderEmployees();
       addAudit('Employee Deleted', `Deleted ${emp.name} by ${currentPartner.name}`);

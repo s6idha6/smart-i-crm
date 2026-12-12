@@ -11,7 +11,9 @@
  *    - Execute as: "Me" (your email)
  *    - Who has access: "Anyone" (allows your 3 partners from mobile browsers to sync data securely)
  * 6. Click "Deploy", authorize permissions, and COPY the Web App URL (ends with /exec).
- * 7. Paste that URL AND the same API_SECURITY_KEY (below) into the CRM under "Google Drive Cloud Sync".
+ * 7. Paste that URL into the CRM's config.js (driveUrl) so every partner's phone/laptop uses the same database.
+ *    Each partner signs in with their own CRM username + PIN; the backend checks it against the "Partners" sheet.
+ *    (API_SECURITY_KEY below is an optional admin master key; leave it as the placeholder to disable.)
  * 8. After editing this script later: Deploy -> Manage deployments -> Edit -> New version -> Deploy.
  */
 
@@ -31,9 +33,12 @@ function doPost(e) {
   return handleRequest(e);
 }
 
+const DEFAULT_PARTNER = { id: "P01", name: "Sridhar", username: "sridhar", pin: "1234", role: "Primary Partner / Administrator", isPrimary: true, status: "Active", lastLogin: "" };
+const DATA_KINDS = { lead: "Leads", quotation: "Quotations", employee: "Employees" };
+
 function handleRequest(e) {
   const lock = LockService.getScriptLock();
-  lock.tryLock(10000); // Prevent concurrent write collisions from 3 partners
+  lock.waitLock(30000); // Prevent concurrent write collisions between partners
 
   try {
     let payload = {};
@@ -43,24 +48,29 @@ function handleRequest(e) {
       payload = e.parameter;
     }
 
-    // Verify Secret Token
-    const expectedKey = PropertiesService.getScriptProperties().getProperty("API_SECURITY_KEY") || API_SECURITY_KEY;
-    if (!payload.securityKey || payload.securityKey !== expectedKey) {
-      return responseJSON({ status: "error", message: "Unauthorized Security Key" });
+    const action = payload.action || "GET_ALL_DATA";
+    if (action === "PING") {
+      return responseJSON({ status: "success", message: "Smart I CRM backend is online." });
     }
 
-    const action = payload.action || "GET_ALL_DATA";
     const ss = getOrCreateSpreadsheet();
+    const user = authenticate(ss, payload);
+    if (!user) {
+      return responseJSON({ status: "error", code: "AUTH", message: "Invalid username or PIN" });
+    }
+    if (user.locked) {
+      return responseJSON({ status: "error", code: "LOCKED", message: "Too many wrong attempts. Try again in 10 minutes." });
+    }
 
     switch (action) {
-      case "PING":
-        return responseJSON({ status: "success", message: "Google Drive & Sheets CRM Backend Connected Successfully!" });
+      case "LOGIN":
+        return responseJSON({ status: "success", partner: user.partner });
 
       case "GET_ALL_DATA":
-        return responseJSON(Object.assign({ status: "success" }, getAllData(ss)));
+        return responseJSON(Object.assign({ status: "success" }, getAllData(ss, user)));
 
       case "SYNC_ALL_DATA": {
-        // Push everything from the CRM (upsert by id), then return the merged cloud copy.
+        // Upsert only what this device changed; deleted records are never resurrected.
         const d = payload.data || {};
         const leadsIn = d.leads || [];
         leadsIn.forEach(l => {
@@ -72,13 +82,25 @@ function handleRequest(e) {
         bulkUpsert(ss, "Quotations", d.quotations || [], "id");
         bulkUpsert(ss, "Employees", d.employees || [], "id");
         bulkUpsert(ss, "AuditLogs", d.auditLogs || [], "id");
-        if (d.companyInfo) saveSetting(ss, "companyInfo", d.companyInfo);
-        return responseJSON(Object.assign({ status: "success" }, getAllData(ss)));
+        if (user.isPrimary) {
+          if (d.companyInfo) saveSetting(ss, "companyInfo", d.companyInfo);
+          if (Array.isArray(d.partners) && d.partners.some(p => p && p.isPrimary)) {
+            clearAndReplaceRecords(ss, "Partners", d.partners);
+          }
+        }
+        return responseJSON(Object.assign({ status: "success" }, getAllData(ss, user)));
+      }
+
+      case "DELETE_RECORD": {
+        // Admin only. Records are archived (hidden everywhere), never silently lost.
+        if (!user.isPrimary) return responseJSON({ status: "error", message: "Only the Primary Admin can delete." });
+        const items = payload.items || (payload.kind ? [{ kind: payload.kind, id: payload.id }] : []);
+        items.forEach(it => markDeleted(ss, DATA_KINDS[it.kind], it.id, user.partner.name));
+        return responseJSON({ status: "success", deleted: items.length });
       }
 
       case "SAVE_LEAD":
         const lead = payload.lead;
-        // If site photos uploaded, save them into Google Drive Folder
         if (lead.images && lead.images.length > 0) {
           lead.images = saveImagesToDriveFolder(lead.images, lead.customerName);
         }
@@ -86,18 +108,18 @@ function handleRequest(e) {
         return responseJSON({ status: "success", lead: lead });
 
       case "SAVE_QUOTATION":
-        const quote = payload.quotation;
-        upsertRecord(ss, "Quotations", quote, "id");
-        return responseJSON({ status: "success", quotation: quote });
+        upsertRecord(ss, "Quotations", payload.quotation, "id");
+        return responseJSON({ status: "success", quotation: payload.quotation });
 
       case "ADD_AUDIT":
-        const audit = payload.audit;
-        appendRecord(ss, "AuditLogs", audit);
+        appendRecord(ss, "AuditLogs", payload.audit);
         return responseJSON({ status: "success" });
 
       case "UPDATE_PARTNERS":
-        const partnersList = payload.partners;
-        clearAndReplaceRecords(ss, "Partners", partnersList);
+        if (!user.isPrimary) return responseJSON({ status: "error", message: "Only the Primary Admin can change partners." });
+        if (Array.isArray(payload.partners) && payload.partners.some(p => p && p.isPrimary)) {
+          clearAndReplaceRecords(ss, "Partners", payload.partners);
+        }
         return responseJSON({ status: "success" });
 
       default:
@@ -107,6 +129,58 @@ function handleRequest(e) {
     return responseJSON({ status: "error", message: err.toString() });
   } finally {
     lock.releaseLock();
+  }
+}
+
+// ---- Authentication: username + PIN from the Partners sheet (or optional master key) ----
+function authenticate(ss, payload) {
+  const masterKey = PropertiesService.getScriptProperties().getProperty("API_SECURITY_KEY") || API_SECURITY_KEY;
+  if (payload.securityKey && masterKey && masterKey.indexOf("PUT_YOUR") !== 0 && payload.securityKey === masterKey) {
+    return { isPrimary: true, partner: { name: "Admin Key", username: "admin-key", isPrimary: true } };
+  }
+  const a = payload.auth;
+  if (!a || !a.username || a.pin === undefined || a.pin === "") return null;
+
+  const uname = String(a.username).trim().toLowerCase().replace(/^@/, "");
+  const cache = CacheService.getScriptCache();
+  const failKey = "fail_" + uname.replace(/[^a-z0-9]/g, "_");
+  if (Number(cache.get(failKey) || 0) >= 8) return { locked: true };
+
+  let partners = getSheetRecords(ss, "Partners");
+  if (!partners.length) {
+    appendRecord(ss, "Partners", DEFAULT_PARTNER);
+    partners = [Object.assign({}, DEFAULT_PARTNER)];
+  }
+  const match = partners.find(p =>
+    (String(p.username).toLowerCase() === uname || String(p.name).toLowerCase() === uname) &&
+    String(p.pin) === String(a.pin).trim() && String(p.status || "Active") !== "Disabled");
+  if (!match) {
+    cache.put(failKey, String(Number(cache.get(failKey) || 0) + 1), 600);
+    return null;
+  }
+  cache.remove(failKey);
+  const isPrimary = match.isPrimary === true || String(match.isPrimary).toUpperCase() === "TRUE";
+  match.isPrimary = isPrimary;
+  match.pin = String(match.pin);
+  return { isPrimary: isPrimary, partner: match };
+}
+
+function markDeleted(ss, sheetName, id, by) {
+  if (!sheetName) return;
+  const sheet = ss.getSheetByName(sheetName);
+  if (!sheet) return;
+  const rows = sheet.getDataRange().getValues();
+  const headers = rows[0];
+  ["_deleted", "_deletedBy"].forEach(h => {
+    if (headers.indexOf(h) < 0) { sheet.getRange(1, headers.length + 1).setValue(h).setFontWeight("bold"); headers.push(h); }
+  });
+  const idIdx = headers.indexOf("id"), delIdx = headers.indexOf("_deleted"), byIdx = headers.indexOf("_deletedBy");
+  for (let i = 1; i < rows.length; i++) {
+    if (String(rows[i][idIdx]) === String(id)) {
+      sheet.getRange(i + 1, delIdx + 1).setValue("TRUE");
+      sheet.getRange(i + 1, byIdx + 1).setValue(by + " @ " + new Date().toISOString());
+      return;
+    }
   }
 }
 
@@ -139,13 +213,32 @@ function ensureSheets(ss) {
   setupSheet(ss, "Settings", ["key", "value"]);
 }
 
-function getAllData(ss) {
+function splitDeleted(records) {
+  const live = [], deletedIds = [];
+  records.forEach(r => {
+    if (r._deleted === true || String(r._deleted).toUpperCase() === "TRUE") deletedIds.push(String(r.id));
+    else live.push(r);
+  });
+  return { live: live, deletedIds: deletedIds };
+}
+
+function getAllData(ss, user) {
+  const L = splitDeleted(getSheetRecords(ss, "Leads"));
+  const Q = splitDeleted(getSheetRecords(ss, "Quotations"));
+  const E = splitDeleted(getSheetRecords(ss, "Employees"));
+  let partners = getSheetRecords(ss, "Partners");
+  if (!user.isPrimary) {
+    // Non-admins get names/roles for dropdowns, and only their own PIN
+    partners = partners.map(p => {
+      const mine = String(p.username).toLowerCase() === String(user.partner.username).toLowerCase();
+      return Object.assign({}, p, { pin: mine ? p.pin : "" });
+    });
+  }
   return {
-    leads: getSheetRecords(ss, "Leads"),
-    quotations: getSheetRecords(ss, "Quotations"),
+    leads: L.live, quotations: Q.live, employees: E.live,
+    deletedIds: { leads: L.deletedIds, quotations: Q.deletedIds, employees: E.deletedIds },
     auditLogs: getSheetRecords(ss, "AuditLogs"),
-    partners: getSheetRecords(ss, "Partners"),
-    employees: getSheetRecords(ss, "Employees"),
+    partners: partners,
     settings: { companyInfo: getSetting(ss, "companyInfo") }
   };
 }
@@ -184,9 +277,12 @@ function bulkUpsert(ss, sheetName, records, keyField) {
   const width = headers.length;
   rows.forEach(r => { while (r.length < width) r.push(""); });
   const keyIdx = headers.indexOf(keyField);
+  const delIdx = headers.indexOf("_deleted");
   const index = {};
   for (let i = 1; i < rows.length; i++) index[String(rows[i][keyIdx])] = i;
   records.forEach(rec => {
+    const existing = index[String(rec[keyField])];
+    if (existing !== undefined && delIdx >= 0 && String(rows[existing][delIdx]).toUpperCase() === "TRUE") return; // archived by admin
     const rowData = headers.map(h => {
       const v = rec[h];
       if (v === undefined || v === null) return "";
