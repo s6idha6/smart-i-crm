@@ -1377,12 +1377,13 @@
     <div class="bg-white rounded-3xl shadow-2xl w-full max-w-md overflow-hidden border border-slate-200 animate-fade-in">
       <div class="p-5 bg-slate-900 text-white flex items-center justify-between">
         <div>
-          <h3 class="text-base font-extrabold">Add New Partner / User</h3>
+          <h3 id="partnerModalTitle" class="text-base font-extrabold">Add New Partner / User</h3>
           <p class="text-xs text-slate-400">Create login credentials for your team member</p>
         </div>
         <button onclick="closeAddPartnerModal()" class="p-1.5 rounded-xl hover:bg-slate-800 text-slate-400 hover:text-white transition">✕</button>
       </div>
       <form id="addPartnerForm" onsubmit="handleAddPartnerSubmit(event)" class="p-5 space-y-4">
+        <input type="hidden" id="editPartnerId" value="">
         <div>
           <label class="block text-xs font-bold text-slate-700 mb-1">Unique Company User ID *</label>
           <input type="text" id="newPartnerCompanyId" required placeholder="e.g. SIIS-USR-002" class="w-full px-3.5 py-2.5 text-sm rounded-xl border border-slate-300 focus:ring-2 focus:ring-blue-500 outline-none font-mono font-bold text-blue-700">
@@ -1415,7 +1416,7 @@
         </div>
         <div class="flex justify-end gap-2 pt-2 border-t border-slate-100">
           <button type="button" onclick="closeAddPartnerModal()" class="px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-100 rounded-xl transition">Cancel</button>
-          <button type="submit" class="px-5 py-2 text-xs font-extrabold bg-blue-600 hover:bg-blue-700 text-white rounded-xl shadow-md transition">✅ Create Partner</button>
+          <button type="submit" class="px-5 py-2 text-xs font-extrabold bg-blue-600 hover:bg-blue-700 text-white rounded-xl shadow-md transition"><span id="partnerModalSubmitLabel">✅ Create Partner</span></button>
         </div>
       </form>
     </div>
@@ -2300,15 +2301,18 @@
             ${p.lastLogin || 'Never'}
           </td>
           <td onclick="event.stopPropagation()" class="py-3.5 px-4 text-right space-x-1.5">
+            <button onclick="openEditPartnerModal('${p.id}')" class="px-2.5 py-1 bg-blue-50 text-blue-700 hover:bg-blue-100 rounded-lg font-bold text-[11px] border border-blue-200 transition">
+              ✏️ Edit
+            </button>
             <button onclick="openResetPinModal('${p.id}')" class="px-2.5 py-1 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 rounded-lg font-bold text-[11px] border border-indigo-200 transition">
               ⚡ Generate PIN
             </button>
-            ${!p.isPrimary ? `
+            ${(p.username !== 'sridhar' && !(currentPartner && p.id === currentPartner.id)) ? `
               <button onclick="deletePartnerConfirm('${p.id}')" class="px-2.5 py-1 bg-rose-50 text-rose-700 hover:bg-rose-100 rounded-lg font-bold text-[11px] border border-rose-200 transition">
                 🗑️ Delete
               </button>
             ` : `
-              <span class="text-[10px] text-slate-400 italic px-2">Primary Protected</span>
+              <span class="text-[10px] text-slate-400 italic px-2">Protected</span>
             `}
           </td>
         </tr>
@@ -2323,8 +2327,37 @@
       return false;
     }
 
+    function setPartnerModalMode(editing) {
+      document.getElementById('partnerModalTitle').textContent = editing ? 'Edit Partner / User' : 'Add New Partner / User';
+      document.getElementById('partnerModalSubmitLabel').textContent = editing ? '💾 Save Changes' : '✅ Create Partner';
+    }
+
+    function openEditPartnerModal(partnerId) {
+      if (!requireAdminRights()) return;
+      const p = partners.find(item => item.id === partnerId);
+      if (!p) return;
+      document.getElementById('addPartnerForm').reset();
+      document.getElementById('editPartnerId').value = p.id;
+      document.getElementById('newPartnerCompanyId').value = p.companyId || p.id;
+      document.getElementById('newPartnerName').value = p.name || '';
+      const u = document.getElementById('newPartnerUsername');
+      u.value = p.username || '';
+      u.disabled = (p.username === 'sridhar'); // system admin login name stays fixed
+      document.getElementById('newPartnerRole').value = p.role || '';
+      document.getElementById('newPartnerPin').value = p.pin || '';
+      const adm = document.getElementById('newPartnerIsAdmin');
+      adm.checked = !!p.isPrimary;
+      adm.disabled = (p.username === 'sridhar') || (currentPartner && p.id === currentPartner.id);
+      setPartnerModalMode(true);
+      document.getElementById('modalAddPartner').classList.remove('hidden');
+    }
+
     function openAddPartnerModal() {
       if (!requireAdminRights()) return;
+      document.getElementById('editPartnerId').value = '';
+      document.getElementById('newPartnerUsername').disabled = false;
+      document.getElementById('newPartnerIsAdmin').disabled = false;
+      setPartnerModalMode(false);
       document.getElementById('addPartnerForm').reset();
       generateRandomPinForInput('newPartnerPin');
       const cidEl = document.getElementById('newPartnerCompanyId'); if(cidEl) cidEl.value = 'SIIS-USR-' + String(partners.length + 1).padStart(3, '0');
@@ -2417,8 +2450,8 @@
       const p = partners.find(item => item.id === partnerId);
       if (!p) return;
 
-      if (p.isPrimary) {
-        alert("The Primary Admin account cannot be deleted!");
+      if (p.username === 'sridhar' || (currentPartner && p.id === currentPartner.id)) {
+        alert("This account is protected and cannot be deleted!");
         return;
       }
 
@@ -3936,11 +3969,33 @@
       const username = document.getElementById('newPartnerUsername').value.trim().toLowerCase().replace(/^@/, '');
       const role = document.getElementById('newPartnerRole').value.trim();
       const pin = document.getElementById('newPartnerPin').value.trim();
+      const editId = document.getElementById('editPartnerId').value;
+
+      if (editId) {
+        const ep = partners.find(x => x.id === editId);
+        if (!ep) return;
+        if (!name || !username || !pin) { showToast('⚠️ Please fill all required fields.', 'error'); return; }
+        if (!/^[0-9]{4,6}$/.test(pin)) { showToast('⚠️ PIN must be 4 to 6 digits.', 'error'); return; }
+        if (partners.some(x => x.id !== editId && x.username.toLowerCase() === username)) { showToast('❌ Username already exists!', 'error'); return; }
+        ep.name = name;
+        if (ep.username !== 'sridhar') ep.username = username;
+        ep.role = role || ep.role;
+        ep.pin = pin;
+        ep.companyId = companyId;
+        if (ep.username !== 'sridhar' && !(currentPartner && ep.id === currentPartner.id)) ep.isPrimary = isAdminChecked;
+        closeAddPartnerModal();
+        addAudit('Partner Edited', `Edited partner ${ep.name} (@${ep.username}) by ${currentPartner.name}`);
+        saveState();
+        renderPartnersTab();
+        showToast(`✅ Partner "${ep.name}" updated.`, 'success');
+        return;
+      }
 
       if (!name || !username || !pin) {
         showToast('⚠️ Please fill all required fields.', 'error');
         return;
       }
+      if (!/^[0-9]{4,6}$/.test(pin)) { showToast('⚠️ PIN must be 4 to 6 digits.', 'error'); return; }
       if (partners.some(p => p.username.toLowerCase() === username)) {
         showToast('❌ Username already exists!', 'error');
         return;
