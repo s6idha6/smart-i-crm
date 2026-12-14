@@ -800,7 +800,7 @@
         <svg class="w-5 h-5 text-emerald-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4M7.835 4.697a3.42 3.42 0 001.946-.806 3.42 3.42 0 014.438 0 3.42 3.42 0 001.946.806 3.42 3.42 0 013.138 3.138 3.42 3.42 0 00.806 1.946 3.42 3.42 0 010 4.438 3.42 3.42 0 00-.806 1.946 3.42 3.42 0 01-3.138 3.138 3.42 3.42 0 00-1.946.806 3.42 3.42 0 01-4.438 0 3.42 3.42 0 00-1.946-.806 3.42 3.42 0 01-3.138-3.138z"/></svg>
         <span class="text-[10px] font-bold mt-0.5">Sales</span>
       </button>
-      <button onclick="switchTab('employees')" class="flex flex-col items-center py-1 px-2 text-slate-500 hover:text-blue-600 focus:text-blue-600">
+      <button onclick="switchTab('employees')" id="mnav-employees" class="flex flex-col items-center py-1 px-2 text-slate-500 hover:text-blue-600 focus:text-blue-600">
         <span class="text-base leading-none">👷</span>
         <span class="text-[10px] font-bold mt-0.5">Staff</span>
       </button>
@@ -1649,6 +1649,7 @@
       }
 
       let matched = null;
+      let cloudRejected = false;
       const btn = document.querySelector('#loginForm button[type="submit"]');
       if (cloudConfig.apiUrl) {
         // Central database decides who can sign in (works on any new phone/laptop)
@@ -1660,6 +1661,7 @@
           clearTimeout(t);
           const res = await resp.json();
           if (res.status === 'success' && res.partner) {
+            rememberGoodAuth({ username: cleanUser, pin: cleanPin });
             const cp = Object.assign({}, res.partner, { pin: String(res.partner.pin), isPrimary: res.partner.isPrimary === true || String(res.partner.isPrimary).toUpperCase() === 'TRUE' });
             const idx = partners.findIndex(p => p.username === cp.username);
             if (idx >= 0) partners[idx] = Object.assign({}, partners[idx], cp); else partners.push(cp);
@@ -1671,7 +1673,7 @@
             errBox.classList.remove('hidden');
             return;
           }
-          // AUTH failure: fall through to the local check (admin can still open this device's own copy)
+          else if (res.code === 'AUTH') cloudRejected = true;
         } catch (err) { /* offline: use local accounts below */ }
         if (btn) { btn.disabled = false; btn.textContent = btn.dataset.label || 'Login'; }
       }
@@ -1685,6 +1687,12 @@
         });
         // A partner removed/changed on the server must not keep using an old local copy while online
         if (matched && cloudConfig.apiUrl && !matched.isPrimary && navigator.onLine) matched = null;
+        // Database said no: only the admin who changed the PIN on this device (not yet synced) may continue
+        if (matched && cloudRejected) {
+          const snap = readJSON(SYNC_SNAP_KEY, {});
+          const pending = snap.partners !== undefined && snap.partners !== hashOf(partners);
+          if (!(matched.isPrimary && pending)) matched = null;
+        }
       }
 
       if (!matched) {
@@ -1745,7 +1753,12 @@
       return new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0 }).format(val);
     }
 
+    const ADMIN_ONLY_TABS = ['audit', 'employees', 'partners'];
     function switchTab(tabName) {
+      if (ADMIN_ONLY_TABS.includes(tabName) && !(currentPartner && currentPartner.isPrimary)) {
+        showToast('🔒 Only the Primary Admin can open this section.', 'error');
+        tabName = 'dashboard';
+      }
       const tabs = ['dashboard', 'leads', 'quotes', 'sales', 'audit', 'employees', 'partners'];
       tabs.forEach(t => {
         const view = document.getElementById(`view-${t}`);
@@ -2303,7 +2316,15 @@
     }
 
     // --- ADD PARTNER MODAL ---
+    // Only accounts with Administrator rights may add / edit / delete user accounts and PINs
+    function requireAdminRights() {
+      if (currentPartner && currentPartner.isPrimary) return true;
+      showToast('🔒 Only an Administrator can add, edit or delete user accounts and PINs.', 'error');
+      return false;
+    }
+
     function openAddPartnerModal() {
+      if (!requireAdminRights()) return;
       document.getElementById('addPartnerForm').reset();
       generateRandomPinForInput('newPartnerPin');
       const cidEl = document.getElementById('newPartnerCompanyId'); if(cidEl) cidEl.value = 'SIIS-USR-' + String(partners.length + 1).padStart(3, '0');
@@ -2321,6 +2342,7 @@
     function handleAddPartnerSubmit(e) { return handleSaveNewPartner(e); }
     function handleSaveNewPartner(e) {
       e.preventDefault();
+      if (!requireAdminRights()) return;
       const companyId = (document.getElementById('newPartnerCompanyId')?.value || ('SIIS-USR-' + (partners.length + 1))).trim().toUpperCase();
       const isAdminChecked = document.getElementById('newPartnerIsAdmin')?.checked || false;
       const name = document.getElementById('newPartnerName').value.trim();
@@ -2334,7 +2356,7 @@
       }
 
       const newPartner = {
-        id: "P0" + (partners.length + 1),
+        id: "P" + Date.now().toString(36).toUpperCase(),
         name: name,
         username: username,
         pin: pin,
@@ -2357,6 +2379,7 @@
 
     // --- RESET / GENERATE PIN MODAL ---
     function openResetPinModal(partnerId) {
+      if (!requireAdminRights()) return;
       const p = partners.find(item => item.id === partnerId);
       if (!p) return;
 
@@ -2371,6 +2394,7 @@
 
     function handleConfirmResetPin(e) {
       e.preventDefault();
+      if (!requireAdminRights()) return;
       const partnerId = document.getElementById('resetPinPartnerId').value;
       const newPin = document.getElementById('resetPinNewVal').value.trim();
 
@@ -2389,6 +2413,7 @@
 
     // --- DELETE PARTNER ---
     function deletePartnerConfirm(partnerId) {
+      if (!requireAdminRights()) return;
       const p = partners.find(item => item.id === partnerId);
       if (!p) return;
 
@@ -3460,8 +3485,10 @@
           'Joining Date': e.joinDate || '',
           'Status': e.status
         }));
-        const wsEmp = XLSX.utils.json_to_sheet(empData.length ? empData : [{'Note': 'No employees'}]);
-        XLSX.utils.book_append_sheet(wb, wsEmp, 'Employees');
+        if (currentPartner && currentPartner.isPrimary) {
+          const wsEmp = XLSX.utils.json_to_sheet(empData.length ? empData : [{'Note': 'No employees'}]);
+          XLSX.utils.book_append_sheet(wb, wsEmp, 'Employees');
+        }
 
         const today = new Date().toISOString().split('T')[0];
         XLSX.writeFile(wb, `SmartI_CRM_Export_${today}.xlsx`);
@@ -3507,23 +3534,60 @@
     }
     function readJSON(key, fallback) { try { const v = JSON.parse(localStorage.getItem(key)); return v == null ? fallback : v; } catch (e) { return fallback; } }
 
+    // Credentials the database currently accepts. When the admin changes a PIN/username locally,
+    // the database still holds the old ones until the next sync, so we try known-good ones first.
+    const CLOUD_AUTH_KEY = 'smart_i_cloud_auth_v1';
+    let cloudGoodAuth = readJSON(CLOUD_AUTH_KEY, null);
+    let askedOldAdminCreds = false;
+
     function cloudAuth() {
       return currentPartner ? { username: currentPartner.username, pin: String(currentPartner.pin) } : undefined;
     }
 
-    async function driveApi(payload, authOverride) {
+    function rememberGoodAuth(a) {
+      if (!a || !a.username) return;
+      cloudGoodAuth = { username: String(a.username), pin: String(a.pin) };
+      try { localStorage.setItem(CLOUD_AUTH_KEY, JSON.stringify(cloudGoodAuth)); } catch (e) {}
+    }
+
+    function cloudAuthCandidates() {
+      const list = [];
+      const add = a => { if (a && a.username && a.pin !== undefined && !list.some(x => x.username === a.username && x.pin === a.pin)) list.push(a); };
+      if (cloudGoodAuth && (!currentPartner || currentPartner.isPrimary || cloudGoodAuth.username === currentPartner.username)) add(cloudGoodAuth);
+      add(cloudAuth());
+      if (currentPartner && currentPartner.isPrimary) add({ username: 'sridhar', pin: '1234' }); // database default admin
+      return list;
+    }
+
+    async function rawDriveCall(payload, auth) {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 60000);
       try {
         const resp = await fetch(cloudConfig.apiUrl, {
           method: 'POST',
           signal: ctrl.signal,
-          body: JSON.stringify(Object.assign({ securityKey: cloudConfig.securityKey || undefined, auth: authOverride || cloudAuth() }, payload))
+          body: JSON.stringify(Object.assign({ securityKey: cloudConfig.securityKey || undefined, auth: auth }, payload))
         });
         const res = await resp.json();
         if (res.status !== 'success') { const e = new Error(res.message || 'Drive error'); e.code = res.code; throw e; }
         return res;
       } finally { clearTimeout(timer); }
+    }
+
+    async function driveApi(payload, authOverride) {
+      const cands = authOverride ? [authOverride] : cloudAuthCandidates();
+      let lastErr = null;
+      for (const a of cands) {
+        try {
+          const res = await rawDriveCall(payload, a);
+          if (!authOverride) rememberGoodAuth(a);
+          return res;
+        } catch (e) {
+          lastErr = e;
+          if (e.code !== 'AUTH') throw e;
+        }
+      }
+      throw lastErr || new Error('Invalid username or PIN');
     }
 
     function scheduleAutoSync() {
@@ -3635,6 +3699,8 @@
           });
         }
 
+        if (pushPartners && needPush) rememberGoodAuth(cloudAuth());
+
         // 2) Adopt server state, keeping anything edited/created while the request was in flight
         suppressAutoSync = true;
         const newSnap = { leads: {}, quotations: {}, employees: {} };
@@ -3691,7 +3757,17 @@
       } catch (e) {
         cloudStatus = { ok: false, time: '', err: e.message };
         updateCloudSyncUI();
-        showToast('⚠️ Database sync failed: ' + e.message, 'error');
+        if (e.code === 'AUTH' && currentPartner && currentPartner.isPrimary) {
+          showToast('⚠️ Database still has your OLD username/PIN. Tap the cloud chip -> Save & Sync and enter the old admin login once.', 'error');
+          if (silent !== true && !askedOldAdminCreds) {
+            askedOldAdminCreds = true;
+            const u = window.prompt('Enter the OLD admin username saved in the database (default: sridhar)', 'sridhar');
+            const pn = u ? window.prompt('Enter the OLD admin PIN saved in the database (default: 1234)', '') : '';
+            if (u && pn) { rememberGoodAuth({ username: u.trim(), pin: pn.trim() }); syncInFlight = false; askedOldAdminCreds = false; return syncDataWithGoogleDrive(false); }
+          }
+        } else {
+          showToast('⚠️ Database sync failed: ' + e.message, 'error');
+        }
       } finally {
         syncInFlight = false;
       }
@@ -3832,6 +3908,11 @@
     // SHOW/HIDE ADMIN-ONLY BUTTONS AFTER LOGIN
     // ============================================================
     function updateAdminButtons() {
+      const isAdmin = !!(currentPartner && currentPartner.isPrimary);
+      ['tab-audit', 'tab-employees', 'mnav-employees'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.classList.toggle('hidden', !isAdmin);
+      });
       const logoBtn = document.getElementById('headerLogoChangeBtn');
       if (logoBtn) {
         if (currentPartner && currentPartner.isPrimary) {
@@ -3848,6 +3929,7 @@
     // ============================================================
     function handleAddPartnerSubmit(e) {
       e.preventDefault();
+      if (!requireAdminRights()) return;
       const companyId = (document.getElementById('newPartnerCompanyId')?.value || ('SIIS-USR-' + (partners.length + 1))).trim().toUpperCase();
       const isAdminChecked = document.getElementById('newPartnerIsAdmin')?.checked || false;
       const name = document.getElementById('newPartnerName').value.trim();
